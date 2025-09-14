@@ -255,8 +255,7 @@ export default function App() {
     if (Number.isFinite(Se) && (Se < 0 || Se > 1)) errors.push("Sensitivity must be between 0 and 1 or 0–100%.");
     if (Number.isFinite(Sp) && (Sp < 0 || Sp > 1)) errors.push("Specificity must be between 0 and 1 or 0–100%.");
     if (errors.length) {
-      alert(errors.join("
-"));
+      alert(errors.join('\n'));
       return;
     }
 
@@ -293,8 +292,7 @@ export default function App() {
     if (Number.isFinite(Se) && (Se < 0 || Se > 1)) errors.push("Sensitivity must be between 0 en 1 or 0–100%.");
     if (Number.isFinite(Sp) && (Sp < 0 || Sp > 1)) errors.push("Specificity must be between 0 en 1 or 0–100%.");
     if (errors.length) {
-      alert(errors.join("
-"));
+      alert(errors.join('\n'));
       return;
     }
 
