@@ -459,7 +459,7 @@ export default function App() {
           </div>
           {/* Aspect-controlled container: width/height ≈ 10:7 */}
           <div className="w-full">
-            <div className="relative w-full" style={{ paddingTop: "70%" }}>
+            <div className="relative w-full" style={{ paddingTop: "60%" }}>
               <div className="absolute inset-0">
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart
