@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from "react";
+import React, { useMemo, useState, useEffect, useRef, useCallback } from "react";
 import {
   LineChart,
   Line,
@@ -7,22 +7,10 @@ import {
   CartesianGrid,
   Tooltip,
   ResponsiveContainer,
-  Legend,
   ReferenceArea,
   ReferenceLine,
+  Customized,
 } from "recharts";
-
-/**
- * PPV Curves Web App (Single-file React)
- * — Clean working build (no export features)
- * — Fixed bugs & added robustness
- *
- * Fixes & improvements
- * - Robust number parsing (handles commas and %)
- * - Safe X-domain when start === end (avoids Recharts zero-span crash)
- * - Chart-level base data to stabilize axes/tooltip with per-series data
- * - Minor UI polish; kept requested aspect (≈10:7) and ticks
- */
 
 // ---------- Math helpers ----------
 function clamp01(x) {
@@ -30,13 +18,11 @@ function clamp01(x) {
   return Math.max(0, Math.min(1, x));
 }
 
-// Normalize number-like strings: allow comma decimal and %
 function normalizeNumericString(v) {
   if (v == null) return "";
   return String(v).trim().replace(/,/g, ".");
 }
 
-// Parse user input such as "0.9", "90%", or "90"
 function parseProbInput(value) {
   const raw = normalizeNumericString(value);
   if (!raw) return NaN;
@@ -44,74 +30,54 @@ function parseProbInput(value) {
   const s = raw.replace(/%$/, "");
   let v = Number(s);
   if (!Number.isFinite(v)) return NaN;
-  if (hasPct || v > 1) v = v / 100; // interpret as percent
+  if (hasPct || v > 1) v = v / 100;
   return clamp01(v);
 }
 
-// LR+ from Se, Sp
+function parsePercentInput(value) {
+  const sNorm = normalizeNumericString(value);
+  const s = String(sNorm ?? "").trim();
+  if (!s) return NaN;
+  const hasPct = /%$/.test(s);
+  const num = Number(s.replace(/%$/, ""));
+  if (!Number.isFinite(num)) return NaN;
+  let v = num;
+  if (!hasPct && v <= 1 && s.includes(".")) v = v * 100;
+  return Math.max(0, Math.min(100, v));
+}
+
 function lrPlus(Se, Sp) {
   const denom = 1 - Sp;
-  if (denom <= 0) return Infinity; // Sp == 1 → ideal
+  if (denom <= 0) return Infinity;
   return Se / denom;
 }
 
-// PPV(p) given LR+ k and prevalence p ∈ [0,1]
 function ppvFromK(p, k) {
-  if (!Number.isFinite(k)) return p <= 0 ? 0 : 1; // ideal test
+  if (!Number.isFinite(k)) return p <= 0 ? 0 : 1;
   return (k * p) / (1 + (k - 1) * p);
 }
 
-// iPPV over [a,b] given LR+ k (closed form)
 function iPPVRangeFromK(a, b, k) {
   const aC = clamp01(a);
   const bC = clamp01(b);
   if (bC <= aC) return NaN;
-  if (!Number.isFinite(k)) return 1; // ideal test → iPPV = 1
-  if (Math.abs(k - 1) < 1e-12) return 0.5 * (aC + bC); // PPV(p)=p
+  if (!Number.isFinite(k)) return 1;
+  if (Math.abs(k - 1) < 1e-12) return 0.5 * (aC + bC);
   const term =
     (k - 1) - (1 / (bC - aC)) * Math.log((1 + (k - 1) * bC) / (1 + (k - 1) * aC));
   return (k / (k - 1) ** 2) * term;
 }
 
-// iPPV over [0,1]
 function iPPVGlobalFromK(k) {
   return iPPVRangeFromK(0, 1, k);
 }
 
-// Generate PPV curve data for recharts (x in %, y in [0,1])
-function makeCurveData(k, startPct = 0, endPct = 100, stepPct = 1) {
-  const data = [];
-  for (let pct = startPct; pct <= endPct + 1e-9; pct += stepPct) {
-    const p = pct / 100;
-    data.push({ pPct: Number(pct.toFixed(3)), PPV: ppvFromK(p, k) });
-  }
-  return data;
-}
-
-// Fallback-safe id
-function uid() {
-  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
-  return `id_${Math.random().toString(36).slice(2)}_${Date.now()}`;
-}
-
-// Color palette for multiple lines
-const COLORS = [
-  "#2563eb", // blue-600
-  "#16a34a", // green-600
-  "#dc2626", // red-600
-  "#9333ea", // purple-600
-  "#0891b2", // cyan-600
-  "#6b7280", // gray-500
-  "#f59e0b", // amber-500
-  "#10b981", // emerald-500
-];
-
 // ---------- Dev sanity tests (non-blocking) ----------
+// NOTE: parsePercentInput must be defined BEFORE this IIFE runs.
 (function runSelfTests() {
   try {
     const approxEq = (a, b, eps = 1e-9) => Math.abs(a - b) < eps;
 
-    // Base checks with k=10
     const k = 10;
     console.assert(approxEq(ppvFromK(0, k), 0), "PPV(0) should be 0");
     console.assert(approxEq(ppvFromK(1, k), 1), "PPV(1) should be 1");
@@ -120,12 +86,10 @@ const COLORS = [
       "Global iPPV must match range [0,1]"
     );
 
-    // parseProbInput tests
     console.assert(approxEq(parseProbInput("0.9"), 0.9), "parse 0.9");
     console.assert(approxEq(parseProbInput("90%"), 0.9), "parse 90%");
     console.assert(approxEq(parseProbInput("90"), 0.9), "parse 90");
 
-    // Numerical integration vs closed-form iPPV on [0,0.2]
     const a = 0, b = 0.2;
     let num = 0, N = 2000;
     for (let i = 0; i < N; i++) {
@@ -136,56 +100,180 @@ const COLORS = [
     const closed = iPPVRangeFromK(a, b, k);
     console.assert(Math.abs(num - closed) < 5e-4, "iPPV closed-form ≈ numerical");
 
-    // Monotonicity: iPPV increases with k
     const k1 = 5, k2 = 10;
     console.assert(
       iPPVRangeFromK(0.05, 0.15, k2) > iPPVRangeFromK(0.05, 0.15, k1),
       "iPPV should grow with LR+"
     );
 
-    // k = 1 → PPV(p)=p and global iPPV = 0.5
     const kEq1 = 1;
     console.assert(approxEq(ppvFromK(0.3, kEq1), 0.3), "k=1: PPV(p)=p");
     console.assert(approxEq(iPPVGlobalFromK(kEq1), 0.5, 1e-12), "k=1: global iPPV=0.5");
     console.assert(approxEq(iPPVRangeFromK(0.1, 0.4, kEq1), 0.25, 1e-12), "k=1: range iPPV=(a+b)/2");
 
-    // k = ∞ → PPV(p)=1 for p>0 en iPPV=1
     const kInf = Infinity;
     console.assert(approxEq(ppvFromK(0, kInf), 0), "k=∞: PPV(0)=0");
     console.assert(approxEq(ppvFromK(0.3, kInf), 1), "k=∞: PPV(p>0)=1");
     console.assert(approxEq(iPPVGlobalFromK(kInf), 1), "k=∞: global iPPV=1");
 
-    // PPV monotone in prevalence (k>0)
     const kMono = 5;
     console.assert(ppvFromK(0.01, kMono) < ppvFromK(0.05, kMono), "PPV increases with prevalence");
 
-    // parsePercentInput tests
     console.assert(parsePercentInput("0.5") === 50, "parsePercentInput 0.5 => 50%");
     console.assert(parsePercentInput("0.05") === 5, "parsePercentInput 0.05 => 5%");
     console.assert(parsePercentInput("5") === 5, "parsePercentInput 5 => 5%");
     console.assert(parsePercentInput("5%") === 5, "parsePercentInput 5% => 5%");
   } catch (e) {
-    // Do not throw in UI
-    // eslint-disable-next-line no-console
     console.warn("Self-tests encountered an issue:", e);
   }
 })();
 
-// Parse percent inputs for clinical band (accepts 0–100 or proportions like 0.05)
-function parsePercentInput(value) {
-  const sNorm = normalizeNumericString(value);
-  const s = String(sNorm ?? "").trim();
-  if (!s) return NaN;
-  const hasPct = /%$/.test(s);
-  const num = Number(s.replace(/%$/, ""));
-  if (!Number.isFinite(num)) return NaN;
-  let v = num;
-  // If user typed a small decimal (e.g., 0.5 or 0.05) without %, interpret as proportion
-  if (!hasPct && v <= 1 && s.includes(".")) v = v * 100;
-  return Math.max(0, Math.min(100, v));
+// ---------- Curve data ----------
+// BUG FIX 1: Instead of having each Line use its own data prop (which breaks
+// Recharts' unified tooltip lookup), we build a single merged dataset where
+// each row has pPct plus one key per study (e.g. "PPV_<id>").
+// The tooltip then correctly reads all values from the same row.
+function makeMergedData(studies, startPct = 0, endPct = 100, stepPct = 1) {
+  const points = [];
+  for (let pct = startPct; pct <= endPct + 1e-9; pct += stepPct) {
+    const p = pct / 100;
+    const row = { pPct: Number(pct.toFixed(3)) };
+    for (const s of studies) {
+      row[`PPV_${s.id}`] = ppvFromK(p, s.k);
+    }
+    points.push(row);
+  }
+  return points;
 }
 
-// Safe X domain (avoid zero-span which can break scales)
+function uid() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  return `id_${Math.random().toString(36).slice(2)}_${Date.now()}`;
+}
+
+// ---------- Export helpers ----------
+
+/**
+ * Export the chart SVG as a PNG download.
+ * We grab the SVG from the DOM, inline a white background, render to canvas,
+ * then trigger a download. Scale factor controls output resolution (2 = 2×).
+ */
+async function exportChartAsPng(svgWrapperRef, filename = "ppv-curves.png", scale = 2) {
+  const svgEl = svgWrapperRef.current?.querySelector("svg");
+  if (!svgEl) throw new Error("SVG element not found. Make sure at least one study is added.");
+
+  // Clone so we can safely mutate without affecting the live chart
+  const clone = svgEl.cloneNode(true);
+
+  // Ensure explicit dimensions on the clone
+  const { width, height } = svgEl.getBoundingClientRect();
+  clone.setAttribute("width", width);
+  clone.setAttribute("height", height);
+
+  // Inject white background rect as first child
+  const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+  bg.setAttribute("width", "100%");
+  bg.setAttribute("height", "100%");
+  bg.setAttribute("fill", "white");
+  clone.insertBefore(bg, clone.firstChild);
+
+  // Recharts uses inline styles but some may reference external fonts/css.
+  // We add a basic font fallback.
+  const style = document.createElementNS("http://www.w3.org/2000/svg", "style");
+  style.textContent = `* { font-family: ui-sans-serif, system-ui, sans-serif; }`;
+  clone.insertBefore(style, clone.firstChild);
+
+  const svgString = new XMLSerializer().serializeToString(clone);
+  const blob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(width * scale);
+      canvas.height = Math.round(height * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.scale(scale, scale);
+      ctx.fillStyle = "white";
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+      URL.revokeObjectURL(url);
+
+      canvas.toBlob((pngBlob) => {
+        if (!pngBlob) { reject(new Error("Canvas toBlob failed")); return; }
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(pngBlob);
+        a.download = filename;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        resolve();
+      }, "image/png");
+    };
+    img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+    img.src = url;
+  });
+}
+
+/**
+ * Copy table data to clipboard as both HTML (for Word/PowerPoint rich paste)
+ * and plain TSV text (fallback for plain-text targets like Notepad).
+ * Returns 'html' | 'text' depending on which method succeeded.
+ */
+async function copyTableToClipboard(studies, clinicalBand, rangeLabel) {
+  if (studies.length === 0) throw new Error("No studies to copy.");
+
+  const headers = ["#", "Title", "Se", "Sp", "LR+", "iPPV (0–100%)", rangeLabel];
+
+  const rows = studies.map((s, idx) => {
+    const k = lrPlus(s.Se, s.Sp);
+    const iGlobal = iPPVGlobalFromK(k);
+    const iRange = iPPVRangeFromK(clinicalBand[0] / 100, clinicalBand[1] / 100, k);
+    return [
+      String(idx + 1),
+      s.name,
+      `${(s.Se * 100).toFixed(1)}%`,
+      `${(s.Sp * 100).toFixed(1)}%`,
+      Number.isFinite(k) ? k.toFixed(2) : "∞",
+      `${(iGlobal * 100).toFixed(1)}%`,
+      Number.isFinite(iRange) ? `${(iRange * 100).toFixed(1)}%` : "—",
+    ];
+  });
+
+  // --- HTML table (rich paste into Word, PowerPoint, Excel) ---
+  const thStyle = `style="border:1px solid #cbd5e1;padding:6px 10px;background:#f1f5f9;font-weight:600;text-align:left;"`;
+  const tdStyle = `style="border:1px solid #cbd5e1;padding:6px 10px;"`;
+  const htmlTable = [
+    `<table style="border-collapse:collapse;font-family:Calibri,Arial,sans-serif;font-size:11pt;">`,
+    `<thead><tr>${headers.map(h => `<th ${thStyle}>${h}</th>`).join("")}</tr></thead>`,
+    `<tbody>`,
+    ...rows.map(r => `<tr>${r.map(cell => `<td ${tdStyle}>${cell}</td>`).join("")}</tr>`),
+    `</tbody></table>`,
+  ].join("");
+
+  // --- Plain TSV (fallback: paste into text editors, bare spreadsheets) ---
+  const tsvRows = [headers, ...rows].map(r => r.join("\t")).join("\n");
+
+  // Try rich clipboard API first (Chrome, Edge, Firefox 127+)
+  if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/html": new Blob([htmlTable], { type: "text/html" }),
+          "text/plain": new Blob([tsvRows], { type: "text/plain" }),
+        }),
+      ]);
+      return "html";
+    } catch {
+      // Fall through to text-only fallback
+    }
+  }
+
+  // Fallback: plain text only (Safari, restricted contexts)
+  await navigator.clipboard.writeText(tsvRows);
+  return "text";
+}
+
 function safeDomain(domain) {
   const [a0, b0] = domain;
   const a = Math.max(0, Math.min(100, Number(a0)));
@@ -198,42 +286,154 @@ function safeDomain(domain) {
   return [a, b];
 }
 
+const COLORS = [
+  "#2563eb",
+  "#16a34a",
+  "#dc2626",
+  "#9333ea",
+  "#0891b2",
+  "#6b7280",
+  "#f59e0b",
+  "#10b981",
+];
+
+/**
+ * Pure-SVG legend rendered inside the Recharts SVG via <Customized>.
+ * Supports multi-row wrapping so it never overflows the chart width.
+ * Font size matches axis tick labels (13px).
+ *
+ * Recharts <Customized> injects: width (total SVG width),
+ * offset ({ left, top, width, height }) = plot area,
+ * margin ({ top, right, bottom, left }).
+ */
+function SvgLegend({ curves = [], width = 600, offset = {}, margin = {} }) {
+  if (!curves.length) return null;
+
+  const plotLeft  = offset.left  ?? (margin.left  ?? 0);
+  const plotWidth = offset.width ?? (width - (margin.left ?? 0) - (margin.right ?? 0));
+  const plotTop   = offset.top   ?? (margin.top   ?? 40);
+
+  const FONT_SIZE  = 13;   // matches axis tick label size
+  const CHAR_W     = 7.2;  // approximate px per character at 13px
+  const SWATCH_W   = 22;
+  const GAP        = 7;    // swatch → text
+  const COL_SPACE  = 18;   // space between items on same row
+  const ROW_H      = 20;   // vertical spacing between rows
+  const PADDING_Y  = 6;    // top padding inside the legend area
+
+  // Build items with computed widths
+  const items = curves.map(c => ({
+    color: c.color,
+    label: c.name,
+    itemW: SWATCH_W + GAP + c.name.length * CHAR_W,
+  }));
+
+  // Wrap items into rows that fit within plotWidth
+  const rows = [];
+  let currentRow = [];
+  let currentRowW = 0;
+
+  for (const item of items) {
+    const needed = currentRow.length === 0
+      ? item.itemW
+      : currentRowW + COL_SPACE + item.itemW;
+
+    if (currentRow.length > 0 && needed > plotWidth) {
+      rows.push(currentRow);
+      currentRow = [item];
+      currentRowW = item.itemW;
+    } else {
+      currentRow.push(item);
+      currentRowW = needed;
+    }
+  }
+  if (currentRow.length) rows.push(currentRow);
+
+  const legendH = rows.length * ROW_H + PADDING_Y;
+  // Position legend block so its bottom aligns just above the plot area
+  const legendTop = plotTop - legendH - 4;
+
+  return (
+    <g>
+      {rows.map((row, rowIdx) => {
+        // Center each row within the plot area
+        const rowW = row.reduce((s, it) => s + it.itemW, 0) + COL_SPACE * (row.length - 1);
+        const rowStartX = plotLeft + plotWidth / 2 - rowW / 2;
+        let cursor = rowStartX;
+        const rowY = legendTop + PADDING_Y + rowIdx * ROW_H;
+
+        return row.map((item, colIdx) => {
+          const x = cursor;
+          cursor += item.itemW + COL_SPACE;
+          return (
+            <g key={`${rowIdx}-${colIdx}`}>
+              <line
+                x1={x} y1={rowY + FONT_SIZE / 2}
+                x2={x + SWATCH_W} y2={rowY + FONT_SIZE / 2}
+                stroke={item.color}
+                strokeWidth={2.5}
+                strokeLinecap="round"
+              />
+              <text
+                x={x + SWATCH_W + GAP}
+                y={rowY + FONT_SIZE / 2}
+                fontSize={FONT_SIZE}
+                fill="#334155"
+                fontFamily="ui-sans-serif, system-ui, sans-serif"
+                dominantBaseline="middle"
+              >
+                {item.label}
+              </text>
+            </g>
+          );
+        });
+      })}
+    </g>
+  );
+}
+
+/**
+ * Compute how many px of top margin the legend needs given the number of
+ * legend rows. Called in the component so the LineChart margin stays in sync.
+ */
+function computeLegendTopMargin(numCurves, plotWidthEstimate = 700) {
+  if (numCurves === 0) return 24;
+  const CHAR_W = 7.2, SWATCH_W = 22, GAP = 7, COL_SPACE = 18, ROW_H = 20, PADDING_Y = 6;
+  // Rough average item width — we don't know labels yet so use a heuristic
+  // This is recalculated precisely inside SvgLegend; here we just need rows count
+  // We'll use 120px as a comfortable average item width
+  const avgItemW = 120;
+  const itemsPerRow = Math.max(1, Math.floor((plotWidthEstimate + COL_SPACE) / (avgItemW + COL_SPACE)));
+  const numRows = Math.ceil(numCurves / itemsPerRow);
+  return numRows * ROW_H + PADDING_Y + 16; // 16px breathing room
+}
+
 export default function App() {
-  // Set browser tab title
   useEffect(() => { document.title = "PPV Curves & iPPV - Clinical Visualizer"; }, []);
-  // Inputs
+
   const [title, setTitle] = useState("");
   const [seInput, setSeInput] = useState("");
   const [spInput, setSpInput] = useState("");
-
-  // Studies list
   const [studies, setStudies] = useState([]);
   const [editingId, setEditingId] = useState(null);
   const [editTitle, setEditTitle] = useState("");
   const [editSe, setEditSe] = useState("");
   const [editSp, setEditSp] = useState("");
-
-  // Clinical band (manual inputs)
-  const [bandStart, setBandStart] = useState(5); // %
-  const [bandEnd, setBandEnd] = useState(15); // %
-
-  // View & overlays
-  const [viewMode, setViewMode] = useState("full"); // 'full' | 'range'
+  const [bandStart, setBandStart] = useState(5);
+  const [bandEnd, setBandEnd] = useState(15);
+  const [viewMode, setViewMode] = useState("full");
   const [showBands, setShowBands] = useState(false);
 
-  // Ordered band for display/logic
   const clinicalBand = useMemo(() => {
     const a = Math.max(0, Math.min(100, Number(bandStart)));
     const b = Math.max(0, Math.min(100, Number(bandEnd)));
     return a <= b ? [a, b] : [b, a];
   }, [bandStart, bandEnd]);
 
-  // Axis domains & ticks per view
   const xDomainRaw = viewMode === "full" ? [0, 100] : clinicalBand;
   const xDomain = safeDomain(xDomainRaw);
 
   function computeRangeTicks(a, b) {
-    // Aim for ~5 ticks including ends
     const span = Math.max(1, b - a);
     const step = span / 4;
     const arr = [a, a + step, a + 2 * step, a + 3 * step, b];
@@ -248,25 +448,13 @@ export default function App() {
     const Se = parseProbInput(seInput);
     const Sp = parseProbInput(spInput);
     const name = title.trim() || `Study ${studies.length + 1}`;
-
     const errors = [];
     if (!Number.isFinite(Se)) errors.push("Please provide a valid sensitivity.");
     if (!Number.isFinite(Sp)) errors.push("Please provide a valid specificity.");
-    if (Number.isFinite(Se) && (Se < 0 || Se > 1)) errors.push("Sensitivity must be between 0 and 1 or 0–100%.");
-    if (Number.isFinite(Sp) && (Sp < 0 || Sp > 1)) errors.push("Specificity must be between 0 and 1 or 0–100%.");
-    if (errors.length) {
-      alert(errors.join('\n'));
-      return;
-    }
-
+    if (errors.length) { alert(errors.join('\n')); return; }
     const k = lrPlus(Se, Sp);
-    const study = { id: uid(), name, Se, Sp, k };
-    setStudies((s) => [...s, study]);
-
-    // Clear all inputs after add
-    setSeInput("");
-    setSpInput("");
-    setTitle("");
+    setStudies((s) => [...s, { id: uid(), name, Se, Sp, k }]);
+    setSeInput(""); setSpInput(""); setTitle("");
   }
 
   function startEdit(s) {
@@ -275,63 +463,79 @@ export default function App() {
     setEditSe((s.Se * 100).toFixed(1) + "%");
     setEditSp((s.Sp * 100).toFixed(1) + "%");
   }
-  function cancelEdit() {
-    setEditingId(null);
-    setEditTitle("");
-    setEditSe("");
-    setEditSp("");
-  }
+  function cancelEdit() { setEditingId(null); setEditTitle(""); setEditSe(""); setEditSp(""); }
   function saveEdit(id) {
     const Se = parseProbInput(editSe);
     const Sp = parseProbInput(editSp);
     const name = editTitle.trim() || "Untitled";
-
     const errors = [];
     if (!Number.isFinite(Se)) errors.push("Please provide a valid sensitivity.");
     if (!Number.isFinite(Sp)) errors.push("Please provide a valid specificity.");
-    if (Number.isFinite(Se) && (Se < 0 || Se > 1)) errors.push("Sensitivity must be between 0 en 1 or 0–100%.");
-    if (Number.isFinite(Sp) && (Sp < 0 || Sp > 1)) errors.push("Specificity must be between 0 en 1 or 0–100%.");
-    if (errors.length) {
-      alert(errors.join('\n'));
-      return;
-    }
-
+    if (errors.length) { alert(errors.join('\n')); return; }
     setStudies((prev) =>
-      prev.map((s) => {
-        if (s.id !== id) return s;
-        const k = lrPlus(Se, Sp);
-        return { ...s, name, Se, Sp, k };
-      })
+      prev.map((s) => s.id !== id ? s : { ...s, name, Se, Sp, k: lrPlus(Se, Sp) })
     );
     cancelEdit();
   }
+  function removeStudy(id) { setStudies((s) => s.filter((x) => x.id !== id)); }
 
-  function removeStudy(id) {
-    setStudies((s) => s.filter((x) => x.id !== id));
-  }
-
-  // Build curves per view
-  const curves = useMemo(() => {
+  // BUG FIX 1: Single merged dataset for chart — tooltip works correctly
+  const { mergedData, curves } = useMemo(() => {
     const [start, end] = xDomain;
-    return studies.map((s, index) => ({
-      id: s.id,
-      name: s.name,
+    const studiesWithColor = studies.map((s, index) => ({
+      ...s,
       color: COLORS[index % COLORS.length],
-      data: makeCurveData(s.k, start, end, 1),
-      k: s.k,
-      Se: s.Se,
-      Sp: s.Sp,
+      dataKey: `PPV_${s.id}`,
     }));
+    const merged = makeMergedData(studiesWithColor, start, end, 1);
+    return { mergedData: merged, curves: studiesWithColor };
   }, [studies, xDomain]);
 
-  // Chart-level base data improves axis stability & tooltip behavior
-  const baseData = useMemo(() => {
-    const [start, end] = xDomain;
-    // Use k=1 to generate a simple array of x points; y is irrelevant
-    return makeCurveData(1, start, end, 1).map(({ pPct }) => ({ pPct }));
-  }, [xDomain]);
-
   const rangeLabel = `iPPV (${clinicalBand[0]}–${clinicalBand[1]}%)`;
+
+  // Export state
+  const chartWrapperRef = useRef(null);
+  const [exportStatus, setExportStatus] = useState(null); // null | 'exporting' | 'done' | 'error'
+  const [copyStatus, setCopyStatus] = useState(null);     // null | 'copying' | 'done' | 'text' | 'error'
+
+  const handleExportChart = useCallback(async () => {
+    if (studies.length === 0) { setExportStatus("error"); setTimeout(() => setExportStatus(null), 2500); return; }
+    setExportStatus("exporting");
+    try {
+      await exportChartAsPng(chartWrapperRef, "ppv-curves.png", 2);
+      setExportStatus("done");
+    } catch (e) {
+      console.error("Chart export failed:", e);
+      setExportStatus("error");
+    } finally {
+      setTimeout(() => setExportStatus(null), 2500);
+    }
+  }, [studies]);
+
+  const handleCopyTable = useCallback(async () => {
+    if (studies.length === 0) { setCopyStatus("error"); setTimeout(() => setCopyStatus(null), 2500); return; }
+    setCopyStatus("copying");
+    try {
+      const mode = await copyTableToClipboard(studies, clinicalBand, rangeLabel);
+      setCopyStatus(mode === "html" ? "done" : "text");
+    } catch (e) {
+      console.error("Copy failed:", e);
+      setCopyStatus("error");
+    } finally {
+      setTimeout(() => setCopyStatus(null), 2500);
+    }
+  }, [studies, clinicalBand, rangeLabel]);
+
+  // BUG FIX 2: Interpretation bands as a plain array (not a fragment) so
+  // Recharts can properly mount/unmount them when showBands toggles.
+  const interpretationBands = [
+    { y0: 0.0, y1: 0.2, color: "#f44336" },
+    { y0: 0.2, y1: 0.35, color: "#ff9800" },
+    { y0: 0.35, y1: 0.5, color: "#ffeb3b" },
+    { y0: 0.5, y1: 0.65, color: "#8bc34a" },
+    { y0: 0.65, y1: 1.0, color: "#2e7d32" },
+  ];
+  const interpretationLines = [0.2, 0.35, 0.5, 0.65];
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -383,40 +587,27 @@ export default function App() {
             </div>
           </div>
 
-          {/* Clinical range manual inputs */}
           <div className="mt-5">
             <label className="block text-sm font-medium mb-2">Clinical prevalence range</label>
             <div className="grid grid-cols-2 gap-3 md:max-w-sm">
               <div>
                 <label className="block text-xs text-slate-600">Start (%)</label>
                 <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={0.1}
+                  type="number" min={0} max={100} step={0.1}
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   value={bandStart}
                   onChange={(e) => setBandStart(e.target.value === "" ? 0 : Number(e.target.value))}
-                  onBlur={(e) => {
-                    const v = parsePercentInput(e.target.value);
-                    if (Number.isFinite(v)) setBandStart(v);
-                  }}
+                  onBlur={(e) => { const v = parsePercentInput(e.target.value); if (Number.isFinite(v)) setBandStart(v); }}
                 />
               </div>
               <div>
                 <label className="block text-xs text-slate-600">End (%)</label>
                 <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={0.1}
+                  type="number" min={0} max={100} step={0.1}
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   value={bandEnd}
                   onChange={(e) => setBandEnd(e.target.value === "" ? 0 : Number(e.target.value))}
-                  onBlur={(e) => {
-                    const v = parsePercentInput(e.target.value);
-                    if (Number.isFinite(v)) setBandEnd(v);
-                  }}
+                  onBlur={(e) => { const v = parsePercentInput(e.target.value); if (Number.isFinite(v)) setBandEnd(v); }}
                 />
               </div>
             </div>
@@ -455,20 +646,49 @@ export default function App() {
         <div className="bg-white rounded-2xl shadow p-4 mb-6 overflow-hidden">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-lg font-semibold">PPV curves</h2>
-            <p className="text-sm text-slate-500">Shaded area: {clinicalBand[0]}–{clinicalBand[1]}% prevalence</p>
+            <div className="flex items-center gap-3">
+              <p className="text-sm text-slate-500">Shaded area: {clinicalBand[0]}–{clinicalBand[1]}% prevalence</p>
+              <button
+                onClick={handleExportChart}
+                disabled={exportStatus === "exporting" || studies.length === 0}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-medium border transition-colors
+                  ${exportStatus === "done" ? "bg-green-50 border-green-300 text-green-700" :
+                    exportStatus === "error" ? "bg-red-50 border-red-300 text-red-700" :
+                    studies.length === 0 ? "bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed" :
+                    "bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400"}`}
+              >
+                {exportStatus === "exporting" ? (
+                  <><span className="animate-spin inline-block w-3.5 h-3.5 border-2 border-slate-400 border-t-transparent rounded-full" />Exporting…</>
+                ) : exportStatus === "done" ? (
+                  <>✓ Saved!</>
+                ) : exportStatus === "error" ? (
+                  <>✗ Failed</>
+                ) : (
+                  <>
+                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                    </svg>
+                    Export PNG
+                  </>
+                )}
+              </button>
+            </div>
           </div>
-          {/* Aspect-controlled container: width/height ≈ 10:7 */}
-          <div className="w-full">
+          <div className="w-full" ref={chartWrapperRef}>
             <div className="relative w-full" style={{ paddingTop: "60%" }}>
               <div className="absolute inset-0">
                 <ResponsiveContainer width="100%" height="100%">
+                  {/*
+                    BUG FIX 1: Chart now uses mergedData (one row per x-value, all
+                    PPV values as named keys). Each Line references its own dataKey.
+                    This ensures Recharts' tooltip can look up all values from the
+                    same data row, giving correct readings on hover.
+                  */}
                   <LineChart
-                    data={baseData}
-                    margin={{ top: 16, right: 32, bottom: 64, left: 130 }}
+                    data={mergedData}
+                    margin={{ top: computeLegendTopMargin(curves.length), right: 32, bottom: 64, left: 130 }}
                   >
-                    {/* Grid */}
                     <CartesianGrid strokeDasharray="3 3" />
-
                     <XAxis
                       type="number"
                       dataKey="pPct"
@@ -485,24 +705,20 @@ export default function App() {
                       ticks={yTicks}
                       allowDataOverflow
                       tickFormatter={(v) => `${Math.round(v * 100)}%`}
-                      label={{ value: "PPV", angle: -90, position: "left", offset: 10 }}
+                      label={{ value: "PPV", angle: -90, position: "insideLeft", offset: 10 }}
                     />
-
-                    {/* Tooltip: solid white background and 1-decimal PPV */}
                     <Tooltip
                       formatter={(value, name) => {
-                        if (typeof value === "number") {
-                          return [`${(value * 100).toFixed(1)}%`, name];
-                        }
+                        if (typeof value === "number") return [`${(value * 100).toFixed(1)}%`, name];
                         return [value, name];
                       }}
-                      labelFormatter={(label) => `Prevalence: ${Number(label).toFixed(0)}%`}
+                      labelFormatter={(label) => `Prevalence: ${Number(label).toFixed(1)}%`}
                       contentStyle={{ backgroundColor: "#ffffff", border: "1px solid #e2e8f0" }}
                       wrapperStyle={{ outline: "none" }}
                     />
-
-                    {/* Legend at top to prevent overlap with X label */}
-                    <Legend verticalAlign="top" align="center" wrapperStyle={{ paddingBottom: 8 }} />
+                    {/* SVG-native legend: survives PNG export unlike Recharts <Legend>
+                        which uses foreignObject and is silently dropped by canvas */}
+                    <Customized component={(props) => <SvgLegend {...props} curves={curves} />} />
 
                     {/* Clinical band shading */}
                     <ReferenceArea
@@ -515,41 +731,35 @@ export default function App() {
                       strokeOpacity={0}
                     />
 
-                    {/* Optional interpretation bands */}
-                    {showBands && (
-                      <>
-                        {[
-                          { y0: 0.0, y1: 0.2, color: "#f44336" },
-                          { y0: 0.2, y1: 0.35, color: "#ff9800" },
-                          { y0: 0.35, y1: 0.5, color: "#ffeb3b" },
-                          { y0: 0.5, y1: 0.65, color: "#8bc34a" },
-                          { y0: 0.65, y1: 1.0, color: "#2e7d32" },
-                        ].map((band, i) => (
-                          <ReferenceArea
-                            key={i}
-                            x1={xDomain[0]}
-                            x2={xDomain[1]}
-                            y1={band.y0}
-                            y2={band.y1}
-                            fill={band.color}
-                            fillOpacity={0.1}
-                            strokeOpacity={0}
-                          />
-                        ))}
-                        {[0.2, 0.35, 0.5, 0.65].map((y, idx) => (
-                          <ReferenceLine key={idx} y={y} stroke="#e2e8f0" strokeDasharray="3 3" />
-                        ))}
-                      </>
-                    )}
+                    {/*
+                      BUG FIX 2: Interpretation bands rendered as individual
+                      conditional elements (not wrapped in a fragment). Recharts
+                      iterates its direct children by type; a fragment is opaque
+                      to it and prevents proper mount/unmount on toggle.
+                    */}
+                    {showBands && interpretationBands.map((band, i) => (
+                      <ReferenceArea
+                        key={`band-${i}`}
+                        x1={xDomain[0]}
+                        x2={xDomain[1]}
+                        y1={band.y0}
+                        y2={band.y1}
+                        fill={band.color}
+                        fillOpacity={0.1}
+                        strokeOpacity={0}
+                      />
+                    ))}
+                    {showBands && interpretationLines.map((y, idx) => (
+                      <ReferenceLine key={`ref-${idx}`} y={y} stroke="#e2e8f0" strokeDasharray="3 3" />
+                    ))}
 
-                    {/* Curves */}
+                    {/* Curves — no per-Line data prop needed anymore */}
                     {curves.map((c) => (
                       <Line
                         key={c.id}
                         type="monotone"
-                        data={c.data}
+                        dataKey={c.dataKey}
                         name={c.name}
-                        dataKey="PPV"
                         stroke={c.color}
                         strokeWidth={2}
                         dot={false}
@@ -568,7 +778,35 @@ export default function App() {
 
         {/* Studies table */}
         <div className="bg-white rounded-2xl shadow p-4">
-          <h2 className="text-lg font-semibold mb-3">Studies</h2>
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-lg font-semibold">Studies</h2>
+            <button
+              onClick={handleCopyTable}
+              disabled={copyStatus === "copying" || studies.length === 0}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-medium border transition-colors
+                ${copyStatus === "done" || copyStatus === "text" ? "bg-green-50 border-green-300 text-green-700" :
+                  copyStatus === "error" ? "bg-red-50 border-red-300 text-red-700" :
+                  studies.length === 0 ? "bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed" :
+                  "bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400"}`}
+            >
+              {copyStatus === "copying" ? (
+                <><span className="animate-spin inline-block w-3.5 h-3.5 border-2 border-slate-400 border-t-transparent rounded-full" />Copying…</>
+              ) : copyStatus === "done" ? (
+                <>✓ Copied as table!</>
+              ) : copyStatus === "text" ? (
+                <>✓ Copied as text</>
+              ) : copyStatus === "error" ? (
+                <>✗ Failed</>
+              ) : (
+                <>
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                  </svg>
+                  Copy table
+                </>
+              )}
+            </button>
+          </div>
           {studies.length === 0 ? (
             <p className="text-sm text-slate-600">No studies added yet.</p>
           ) : (
@@ -590,49 +828,25 @@ export default function App() {
                   {studies.map((s, idx) => {
                     const k = lrPlus(s.Se, s.Sp);
                     const iGlobal = iPPVGlobalFromK(k);
-                    const iRange = iPPVRangeFromK(
-                      clinicalBand[0] / 100,
-                      clinicalBand[1] / 100,
-                      k
-                    );
+                    const iRange = iPPVRangeFromK(clinicalBand[0] / 100, clinicalBand[1] / 100, k);
                     const isEditing = editingId === s.id;
                     return (
                       <tr key={s.id} className="border-b last:border-b-0 align-middle">
                         <td className="py-2 pr-3">{idx + 1}</td>
                         <td className="py-2 pr-3">
                           {isEditing ? (
-                            <input
-                              className="rounded-md border border-slate-300 px-2 py-1"
-                              value={editTitle}
-                              onChange={(e) => setEditTitle(e.target.value)}
-                            />
-                          ) : (
-                            s.name
-                          )}
+                            <input className="rounded-md border border-slate-300 px-2 py-1" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+                          ) : s.name}
                         </td>
                         <td className="py-2 pr-3">
                           {isEditing ? (
-                            <input
-                              className="w-24 rounded-md border border-slate-300 px-2 py-1"
-                              value={editSe}
-                              onChange={(e) => setEditSe(e.target.value)}
-                              placeholder="e.g., 90%"
-                            />
-                          ) : (
-                            `${(s.Se * 100).toFixed(1)}%`
-                          )}
+                            <input className="w-24 rounded-md border border-slate-300 px-2 py-1" value={editSe} onChange={(e) => setEditSe(e.target.value)} placeholder="e.g., 90%" />
+                          ) : `${(s.Se * 100).toFixed(1)}%`}
                         </td>
                         <td className="py-2 pr-3">
                           {isEditing ? (
-                            <input
-                              className="w-24 rounded-md border border-slate-300 px-2 py-1"
-                              value={editSp}
-                              onChange={(e) => setEditSp(e.target.value)}
-                              placeholder="e.g., 95%"
-                            />
-                          ) : (
-                            `${(s.Sp * 100).toFixed(1)}%`
-                          )}
+                            <input className="w-24 rounded-md border border-slate-300 px-2 py-1" value={editSp} onChange={(e) => setEditSp(e.target.value)} placeholder="e.g., 95%" />
+                          ) : `${(s.Sp * 100).toFixed(1)}%`}
                         </td>
                         <td className="py-2 pr-3">{Number.isFinite(k) ? k.toFixed(2) : "∞"}</td>
                         <td className="py-2 pr-3">{(iGlobal * 100).toFixed(1)}%</td>
@@ -659,7 +873,7 @@ export default function App() {
           )}
         </div>
 
-        {/* Footer explanation */}
+        {/* Footer */}
         <footer className="mt-10 text-xs text-slate-600 leading-relaxed">
           <h3 className="text-sm font-semibold mb-2">How this works</h3>
           <p className="mb-2">
@@ -675,8 +889,6 @@ export default function App() {
             Clinical reading: pick a prevalence of interest on the x‑axis (or set a clinical band) and read the PPV on each curve. Use the range iPPV to get a
             one‑number summary inside your band (e.g., 5–15%). Interpretation bands can be toggled on/off to map PPV into simple categories.
           </p>
-
-          {/* Interpretation bands legend */}
           <div className="mt-4">
             <h4 className="text-xs font-semibold mb-1">Interpretation bands legend</h4>
             <table className="text-xs">
@@ -689,9 +901,7 @@ export default function App() {
               </tbody>
             </table>
           </div>
-
           <p className="mt-4 mb-6">Assumptions: fixed operating point (Se, Sp); PPV depends on prevalence; no harms/benefits weighting included.</p>
-
           <div className="mt-6 border-t border-slate-200 pt-3 text-[11px] text-slate-500">
             Developed by <span className="font-medium">Jonas Ver Berne</span> · © {new Date().getFullYear()}
           </div>
